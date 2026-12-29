@@ -15,8 +15,10 @@
 package posix
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -89,8 +91,10 @@ func mkdirAll(name string, perm os.FileMode) error {
 		return syncDir(dir, func() error {
 			// We'll see ErrNotExist if the final entry in the requested path doesn't exist,
 			// so we simply attempt to create it in here.
-			if err := os.Mkdir(name, perm); err != nil {
-				return fmt.Errorf("%q: %v", name, err)
+			//
+			// Ignore ErrExist as that just means someone else raced us and got there first.
+			if err := os.Mkdir(name, perm); err != nil && !errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%q: %w", name, err)
 			}
 			return nil
 		})
@@ -139,7 +143,7 @@ func overwrite(name string, d []byte) error {
 	if err := mkdirAll(dir, dirPerm); err != nil {
 		return fmt.Errorf("failed to make directory structure: %w", err)
 	}
-	return syncDir(dir, func() error {
+	return syncDir(dir, func() (err error) {
 		dir, _ := filepath.Split(name)
 		if err := mkdirAll(dir, dirPerm); err != nil {
 			return fmt.Errorf("failed to make entries directory structure: %w", err)
@@ -149,8 +153,16 @@ func overwrite(name string, d []byte) error {
 		if err != nil {
 			return fmt.Errorf("failed to create temp file: %v", err)
 		}
+		defer func() {
+			// This deletes any temporary files that we don't return to the user due to error.
+			if err != nil {
+				if err := os.Remove(tmpName); err != nil {
+					slog.WarnContext(context.Background(), "Failed to remove temporary file", slog.String("tmpname", tmpName), slog.Any("error", err))
+				}
+			}
+		}()
 
-		if err := os.Rename(tmpName, name); err != nil {
+		if err = os.Rename(tmpName, name); err != nil {
 			return fmt.Errorf("failed to rename temporary file to target %q: %w", name, err)
 		}
 		return nil
@@ -174,22 +186,35 @@ func createTemp(prefix string, d []byte) (name string, err error) {
 		f, err = os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|os.O_SYNC, filePerm)
 		if err == nil {
 			break
-		} else if os.IsExist(err) {
+		} else if errors.Is(err, os.ErrExist) {
 			if try++; try < 10000 {
 				continue
 			}
 			return "", &os.PathError{Op: "createtemp", Path: prefix + "*", Err: os.ErrExist}
+		} else {
+			return "", err
 		}
 	}
 
 	defer func() {
-		if errC := f.Close(); errC != nil && err == nil {
-			err = errC
+		// This deletes any temporary files that we don't return to the user due to error.
+		if err != nil {
+			if err := os.Remove(name); err != nil {
+				slog.WarnContext(context.Background(), "Failed to remove temporary file", slog.String("name", name), slog.Any("error", err))
+			}
+			name = ""
+		}
+	}()
+	defer func() {
+		if errC := f.Close(); errC != nil {
+			if err == nil {
+				err = errC
+			}
 		}
 	}()
 
-	if n, err := f.Write(d); err != nil {
-		return "", fmt.Errorf("failed to write to temporary file %q: %v", name, err)
+	if n, writeErr := f.Write(d); writeErr != nil {
+		return "", fmt.Errorf("failed to write to temporary file %q: %w", name, writeErr)
 	} else if l := len(d); n < l {
 		return "", fmt.Errorf("short write on %q, %d < %d", name, n, l)
 	}
