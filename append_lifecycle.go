@@ -33,7 +33,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/mod/sumdb/note"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/klog/v2"
+	"log/slog"
 )
 
 const (
@@ -60,6 +62,9 @@ const (
 
 	// DefaultEntrySizeLimit is the maximum possible size of data for a single entry, as specified by C2SP tlog-tiles.
 	DefaultEntrySizeLimit = 1<<16 - 1
+
+	// DefaultShutdownTimeout is the maximum duration to wait for the shutdown process to complete.
+	DefaultShutdownTimeout = 60 * time.Second
 )
 
 var (
@@ -285,8 +290,10 @@ func NewAppender(ctx context.Context, d Driver, opts *AppendOptions) (*Appender,
 		go sd.updateStats(ctx, r, opts.statsInterval)
 	}
 	t := terminator{
-		delegate:       a.Add,
-		readCheckpoint: r.ReadCheckpoint,
+		delegate:        a.Add,
+		readCheckpoint:  r.ReadCheckpoint,
+		followers:       opts.followers,
+		shutdownTimeout: opts.shutdownTimeout,
 	}
 	// TODO(mhutchinson): move this into the decorators
 	a.Add = func(ctx context.Context, entry *Entry) IndexFuture {
@@ -480,6 +487,8 @@ func (i *integrationStats) statsDecorator(delegate AddFn) AddFn {
 type terminator struct {
 	delegate       AddFn
 	readCheckpoint func(ctx context.Context) ([]byte, error)
+	followers      []Follower
+
 	// This mutex guards the stopped state. We use this instead of an atomic.Boolean
 	// to get the property that no readers of this state can have the lock when the
 	// write gets it. This means that no in-flight Add operations will be occurring on
@@ -487,8 +496,12 @@ type terminator struct {
 	mu      sync.RWMutex
 	stopped bool
 
-	// largestIssued tracks the largest index allocated by this appender.
-	largestIssued atomic.Uint64
+	// wantTreeSize tracks a tree size which is large enough to cover all
+	// locally added entries.
+	wantTreeSize atomic.Uint64
+
+	// shutdownTimeout is the maximum duration to wait for the shutdown process to complete.
+	shutdownTimeout time.Duration
 }
 
 func (t *terminator) Add(ctx context.Context, entry *Entry) IndexFuture {
@@ -506,57 +519,96 @@ func (t *terminator) Add(ctx context.Context, entry *Entry) IndexFuture {
 			return i, err
 		}
 
-		// https://github.com/golang/go/issues/63999 - atomically set largest issued index
-		old := t.largestIssued.Load()
-		for old < i.Index && !t.largestIssued.CompareAndSwap(old, i.Index) {
-			old = t.largestIssued.Load()
+		// https://github.com/golang/go/issues/63999 - atomically set minimum tree size for shutdown.
+		wantSize := i.Index + 1
+		old := t.wantTreeSize.Load()
+		for old < wantSize && !t.wantTreeSize.CompareAndSwap(old, wantSize) {
+			old = t.wantTreeSize.Load()
 		}
-		appenderHighestIndex.Record(ctx, otel.Clamp64(t.largestIssued.Load()))
+		appenderHighestIndex.Record(ctx, otel.Clamp64(t.wantTreeSize.Load()-1))
 
 		return i, err
 	}
 }
 
-// Shutdown ensures that all calls to Add that have returned a value will be resolved. Any
-// futures returned by _this appender_ which resolve to an index will be integrated and have
+// Shutdown ensures that all calls to Add that have returned a value will be resolved.
+// Futures returned by _this appender_ which resolve to an index will be integrated and have
 // a checkpoint that commits to them published if this returns successfully.
+// Once published, it ensures that all followers are caught up to the largest index.
 //
 // After this returns, any calls to Add will fail.
 func (t *terminator) Shutdown(ctx context.Context) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.stopped = true
-	maxIndex := t.largestIssued.Load()
-	if maxIndex == 0 {
+
+	wantSize := t.wantTreeSize.Load()
+	if wantSize == 0 {
 		// special case no work done
 		return nil
 	}
-	sleepTime := 0 * time.Millisecond
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		default:
-			time.Sleep(sleepTime)
-		}
-		sleepTime = 100 * time.Millisecond // after the first time, ensure we sleep in any other loops
 
-		cp, err := t.readCheckpoint(ctx)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, t.shutdownTimeout)
+	defer cancel()
+
+	g, gCtx := errgroup.WithContext(timeoutCtx)
+
+	// Wait for checkpoint.
+	g.Go(func() error {
+		ticker := time.NewTicker(1 * time.Nanosecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-gCtx.Done():
+				return gCtx.Err()
+			case <-ticker.C:
+				ticker.Reset(100 * time.Millisecond)
+			}
+
+			cp, err := t.readCheckpoint(gCtx)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				continue
+			}
+			_, size, _, err := parse.CheckpointUnsafe(cp)
+			if err != nil {
 				return err
 			}
-			continue
+			slog.DebugContext(gCtx, "Shutting down, waiting for checkpoint", slog.Uint64("goal", wantSize), slog.Uint64("current", size))
+			if size >= wantSize {
+				return nil
+			}
 		}
-		_, size, _, err := parse.CheckpointUnsafe(cp)
-		if err != nil {
-			return err
-		}
-		klog.V(1).Infof("Shutting down, waiting for checkpoint committing to size %d (current checkpoint is %d)", maxIndex, size)
-		if size > maxIndex {
-			return nil
-		}
+	})
+
+	// Wait for followers to catch up to the largest index.
+	for _, f := range t.followers {
+		g.Go(func() error {
+			ticker := time.NewTicker(1 * time.Nanosecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-gCtx.Done():
+					return gCtx.Err()
+				case <-ticker.C:
+					ticker.Reset(100 * time.Millisecond)
+				}
+
+				processed, err := f.EntriesProcessed(gCtx)
+				if err != nil {
+					return err
+				}
+				slog.DebugContext(gCtx, "Shutting down, waiting for follower", slog.String("follower", f.Name()), slog.Uint64("goal", wantSize), slog.Uint64("processed", processed))
+				if processed >= wantSize {
+					return nil
+				}
+			}
+		})
 	}
+
+	return g.Wait()
 }
 
 // NewAppendOptions creates a new options struct for configuring appender lifecycle instances.
@@ -576,6 +628,7 @@ func NewAppendOptions() *AppendOptions {
 		addDecorators:               make([]func(AddFn) AddFn, 0),
 		pushbackMaxOutstanding:      DefaultPushbackMaxOutstanding,
 		garbageCollectionInterval:   DefaultGarbageCollectionInterval,
+		shutdownTimeout:             DefaultShutdownTimeout,
 	}
 }
 
@@ -619,12 +672,29 @@ type AppendOptions struct {
 
 	// garbageCollectionInterval of zero should be interpreted as requesting garbage collection to be disabled.
 	garbageCollectionInterval time.Duration
+
+	// shutdownTimeout is the maximum duration to wait for the shutdown process to complete.
+	shutdownTimeout time.Duration
+
+	// primarySigner is the "canonical" signer which is used when creating new checkpoints.
+	primarySigner note.Signer
+
+	// additionalSigners are additional signers which are used to sign new checkpoints.
+	additionalSigners []note.Signer
 }
 
 // valid returns an error if an invalid combination of options has been set, or nil otherwise.
 func (o AppendOptions) valid() error {
 	if o.newCP == nil {
 		return errors.New("invalid AppendOptions: WithCheckpointSigner must be set")
+	}
+	if o.primarySigner != nil {
+		origin := o.primarySigner.Name()
+		for _, signer := range o.additionalSigners {
+			if origin != signer.Name() {
+				return fmt.Errorf("additional signer name %q does not match primary signer name %q", signer.Name(), origin)
+			}
+		}
 	}
 	if o.checkpointRepublishInterval > 0 && o.checkpointRepublishInterval < o.checkpointInterval {
 		return fmt.Errorf("invalid AppendOptions: WithCheckpointRepublishInterval (%d) is smaller than WithCheckpointInterval (%d)", o.checkpointRepublishInterval, o.checkpointInterval)
@@ -735,6 +805,10 @@ func (o AppendOptions) GarbageCollectionInterval() time.Duration {
 	return o.garbageCollectionInterval
 }
 
+func (o AppendOptions) ShutdownTimeout() time.Duration {
+	return o.shutdownTimeout
+}
+
 // WithCheckpointSigner is an option for setting the note signer and verifier to use when creating and parsing checkpoints.
 // This option is mandatory for creating logs where the checkpoint is signed locally, e.g. in
 // the Appender mode. This does not need to be provided where the storage will be used to mirror
@@ -743,22 +817,19 @@ func (o AppendOptions) GarbageCollectionInterval() time.Duration {
 // A primary signer must be provided:
 // - the primary signer is the "canonical" signing identity which should be used when creating new checkpoints.
 //
-// Zero or more dditional signers may also be provided.
+// Zero or more additional signers may also be provided.
 // This enables cases like:
 //   - a rolling key rotation, where checkpoints are signed by both the old and new keys for some period of time,
 //   - using different signature schemes for different audiences, etc.
 //
 // When providing additional signers, their names MUST be identical to the primary signer name, and this name will be used
-// as the checkpoint Origin line.
+// as the checkpoint Origin line. This requirement is enforced during Appender initialization.
 //
 // Checkpoints signed by these signer(s) will be standard checkpoints as defined by https://c2sp.org/tlog-checkpoint.
 func (o *AppendOptions) WithCheckpointSigner(s note.Signer, additionalSigners ...note.Signer) *AppendOptions {
 	origin := s.Name()
-	for _, signer := range additionalSigners {
-		if origin != signer.Name() {
-			klog.Exitf("WithCheckpointSigner: additional signer name (%q) does not match primary signer name (%q)", signer.Name(), origin)
-		}
-	}
+	o.primarySigner = s
+	o.additionalSigners = additionalSigners
 	o.newCP = func(ctx context.Context, size uint64, hash []byte) ([]byte, error) {
 		_, span := tracer.Start(ctx, "tessera.SignCheckpoint")
 		defer span.End()
@@ -905,5 +976,15 @@ type WitnessOptions struct {
 // Setting to zero disables garbage collection.
 func (o *AppendOptions) WithGarbageCollectionInterval(interval time.Duration) *AppendOptions {
 	o.garbageCollectionInterval = interval
+	return o
+}
+
+// WithShutdownTimeout allows the maximum duration Tessera will wait for the shutdown
+// process to complete. Any delays in checkpoint finalisation or logs which have not caught up
+// to the checkpoint will cause a timeout error.
+//
+// The default value is DefaultShutdownTimeout.
+func (o *AppendOptions) WithShutdownTimeout(timeout time.Duration) *AppendOptions {
+	o.shutdownTimeout = timeout
 	return o
 }
